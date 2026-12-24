@@ -1,5 +1,6 @@
 import {
   Plugin,
+  Component,
   ItemView,
   WorkspaceLeaf,
   TFolder,
@@ -12,6 +13,7 @@ import {
   PluginSettingTab,
   App,
   Platform,
+  type RequestUrlResponse,
   normalizePath,
   requestUrl,
   MarkdownRenderer,
@@ -36,13 +38,7 @@ function getFileByPath(vault: Vault, path: string): TFile | null {
 const VIEW_TYPE_ARENA = "arena-browser";
 const ICON_ARENA = "layout-grid";
 const CHANNEL_META_FILE = "_channel.md";
-
-/** Replaced at build time when `APIFY_TOKEN` is set in `.env` (see esbuild.config.mjs). */
-declare const __APIFY_TOKEN__: string | undefined;
-function apifyTokenFromBuild(): string {
-  const t = typeof __APIFY_TOKEN__ !== "undefined" ? __APIFY_TOKEN__ : "";
-  return typeof t === "string" ? t.trim() : "";
-}
+const ARENA_API_URL = "https://api.are.na/v3";
 
 const DEFAULT_SETTINGS: ArenaPluginSettings = {
   rootFolder: "arena",
@@ -70,9 +66,7 @@ interface ChannelInfo {
   path: string;
   folder: TFolder;
   blockCount: number;
-  subChannelCount: number;
   lastModified: number;
-  previewFiles: TFile[];
 }
 
 interface BlockInfo {
@@ -83,33 +77,46 @@ interface BlockInfo {
 
 // ─── Are.na API types ────────────────────────────────────────────────────────
 
-interface ArenaImageVariant {
-  url?: string;
+interface ArenaMarkdown {
+  markdown?: string;
+  plain?: string;
 }
 
 interface ArenaBlock {
   id: number;
-  class?: string;
-  title?: string;
-  content?: string;
-  description?: string;
+  type: string;
+  title?: string | null;
+  content?: ArenaMarkdown | null;
+  description?: ArenaMarkdown | null;
   slug?: string;
+  owner?: { slug?: string };
   image?: {
-    original?: ArenaImageVariant;
-    display?: ArenaImageVariant;
-  };
-  source?: { url?: string };
-  attachment?: { url?: string };
+    src?: string;
+    medium?: { src?: string };
+  } | null;
+  source?: { url?: string } | null;
+  attachment?: { url?: string } | null;
 }
 
 interface ArenaChannel {
   id: number;
-  title?: string;
-  slug?: string;
-  length?: number;
-  metadata?: { description?: string };
-  user?: { slug?: string };
-  contents?: ArenaBlock[];
+  title: string;
+  slug: string;
+  description?: ArenaMarkdown | null;
+  owner?: { slug?: string };
+}
+
+interface ArenaContentsPage {
+  data: ArenaBlock[];
+  meta: { next_page: number | null };
+}
+
+function arenaImageExtension(url: string, headers: Record<string, string>): string {
+  const contentType = Object.entries(headers).find(
+    ([key]) => key.toLowerCase() === "content-type",
+  )?.[1];
+  if (contentType?.startsWith("image/webp")) return ".webp";
+  return new URL(url).pathname.match(/\.\w+$/)?.[0] ?? ".jpg";
 }
 
 function collectFolderPaths(folder: TFolder): string[] {
@@ -290,77 +297,112 @@ export default class ArenaPlugin extends Plugin {
 
   importChannelDialog(parentFolder?: TFolder) {
     const modal = new ImportChannelModal(this.app, (url: string) => {
-      void this.importArenaChannel(url, parentFolder);
+      void this.importArenaChannel(url, parentFolder).catch(() => {
+        new Notice("Import failed while saving the channel to your vault.");
+      });
     });
     modal.open();
   }
 
+  private async requestArena<T>(path: string): Promise<T> {
+    const token = this.settings.arenaAccessToken.trim();
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      "User-Agent": `ArenaBrowser/${this.manifest.version} (+https://github.com/jasonmlam/obsidian-arena-plugin)`,
+    };
+    if (token) headers.Authorization = `Bearer ${token}`;
+
+    let response: RequestUrlResponse;
+    try {
+      response = await requestUrl({
+        url: `${ARENA_API_URL}${path}`,
+        headers,
+        throw: false,
+      });
+    } catch {
+      throw new Error("Could not connect to Are.na. Check your connection and try again.");
+    }
+
+    switch (response.status) {
+      case 401:
+        throw new Error("Are.na requires a valid access token. Check the Are.na access token in Arena Browser settings (HTTP 401).");
+      case 403:
+        throw new Error("Are.na denied access (HTTP 403). Check your access to the channel and try again.");
+      case 404:
+        throw new Error("Are.na could not find this channel or it is private (HTTP 404).");
+      case 429:
+        throw new Error("Are.na rate limit reached (HTTP 429). Wait a moment and try again.");
+    }
+    if (response.status < 200 || response.status >= 300) {
+      throw new Error(`Are.na returned HTTP ${response.status}. Try again later.`);
+    }
+    try {
+      return response.json as T;
+    } catch {
+      throw new Error("Are.na returned an unreadable response.");
+    }
+  }
+
   async importArenaChannel(url: string, parentFolder?: TFolder): Promise<void> {
-    // Parse slug from URL (last non-empty path segment)
     let slug: string;
+    let channelUrl: string;
     try {
       const parsed = new URL(url);
       const parts = parsed.pathname.split("/").filter(Boolean);
-      if (parts.length === 0) throw new Error("No path segments");
-      slug = parts[parts.length - 1];
+      if (
+        !["http:", "https:"].includes(parsed.protocol) ||
+        !["are.na", "www.are.na"].includes(parsed.hostname) ||
+        parts.length < 1 ||
+        parts.length > 2 ||
+        parts[0] === "block"
+      ) {
+        throw new Error("Invalid channel URL");
+      }
+      slug = decodeURIComponent(parts[parts.length - 1]);
+      if (!/^[\w-]+$/.test(slug)) throw new Error("Invalid channel slug");
+      channelUrl = `https://www.are.na/${parts.join("/")}`;
     } catch {
       new Notice("Invalid Are.na URL");
       return;
     }
 
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-    };
-    if (this.settings.arenaAccessToken) {
-      headers["Authorization"] = `Bearer ${this.settings.arenaAccessToken}`;
-    }
-
-    new Notice(`Fetching Are.na channel "${slug}"…`);
-
     let channelData: ArenaChannel;
+    const allBlocks: ArenaBlock[] = [];
     try {
-      const res = await requestUrl({
-        url: `https://api.are.na/v2/channels/${slug}`,
-        headers,
-      });
-      channelData = res.json as ArenaChannel;
-    } catch {
-      new Notice(`Import failed: could not fetch channel "${slug}"`);
-      return;
-    }
-
-    if (!channelData || !channelData.id) {
-      new Notice(`Import failed: channel "${slug}" not found`);
-      return;
-    }
-
-    // Collect all blocks — first page is embedded in channel response
-    let allBlocks: ArenaBlock[] = channelData.contents ?? [];
-    const total = channelData.length ?? allBlocks.length;
-    const perPage = 25;
-
-    if (total > allBlocks.length) {
-      // Fetch remaining pages
-      const fetchedFirst = allBlocks.length;
-      const remainingPages = Math.ceil((total - fetchedFirst) / perPage);
-      for (let page = 2; page <= remainingPages + 1; page++) {
-        try {
-          const res = await requestUrl({
-            url: `https://api.are.na/v2/channels/${slug}/contents?page=${page}&per=${perPage}`,
-            headers,
-          });
-          const pageData = res.json as { contents?: ArenaBlock[] };
-          if (pageData.contents)
-            allBlocks = allBlocks.concat(pageData.contents);
-        } catch {
-          new Notice(`Warning: failed to fetch page ${page} of "${slug}"`);
-          break;
-        }
+      const channelPath = `/channels/${slug}`;
+      channelData = await this.requestArena<ArenaChannel>(channelPath);
+      if (!channelData?.id || !channelData.slug) {
+        throw new Error("Are.na returned an unexpected channel response.");
       }
+      let page: number | null = 1;
+      while (page !== null) {
+        const contents: ArenaContentsPage = await this.requestArena(
+          `${channelPath}/contents?per=25&page=${page}`,
+        );
+        const nextPage = contents?.meta?.next_page;
+        if (
+          !Array.isArray(contents?.data) ||
+          (nextPage !== null &&
+            (typeof nextPage !== "number" ||
+              !Number.isInteger(nextPage) ||
+              nextPage <= page))
+        ) {
+          throw new Error(`Are.na returned an unexpected response for page ${page}.`);
+        }
+        allBlocks.push(...contents.data);
+        page = nextPage;
+      }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "Could not load the channel.";
+      new Notice(`Import failed for "${slug}". ${detail}`, 8000);
+      return;
     }
 
     // Create the channel folder
     const channelTitle = channelData.title ?? slug;
+    if (channelData.owner?.slug) {
+      channelUrl = `https://www.are.na/${channelData.owner.slug}/${channelData.slug}`;
+    }
     const folderName = channelTitle.replace(/[/\\:*?"<>|]/g, "-").trim() || slug;
     const parent = parentFolder ? parentFolder.path : this.settings.rootFolder;
     const folderPath = normalizePath(`${parent}/${folderName}`);
@@ -375,13 +417,13 @@ export default class ArenaPlugin extends Plugin {
 
     const metaLines = [
       "---",
-      `title: "${channelTitle.replace(/"/g, '\\"')}"`,
+      `title: ${JSON.stringify(channelTitle)}`,
       `created: ${new Date().toISOString()}`,
-      `description: "${(channelData.metadata?.description ?? "").replace(/"/g, '\\"')}"`,
+      `description: ${JSON.stringify(channelData.description?.markdown ?? "")}`,
       `tags: []`,
       `arena_id: ${channelData.id}`,
       `arena_slug: "${channelData.slug}"`,
-      `arena_url: "https://www.are.na/${channelData.user?.slug ?? ""}/${channelData.slug}"`,
+      `arena_url: ${JSON.stringify(channelUrl)}`,
       "---",
       "",
       `# ${channelTitle}`,
@@ -393,7 +435,7 @@ export default class ArenaPlugin extends Plugin {
     );
 
     // Process blocks
-    const usedNames = new Set<string>();
+    const usedNames = new Set<string>([CHANNEL_META_FILE]);
 
     const deduplicateName = (base: string, ext: string): string => {
       let candidate = `${base}${ext}`;
@@ -406,20 +448,21 @@ export default class ArenaPlugin extends Plugin {
       return candidate;
     };
 
-    for (let i = 0; i < allBlocks.length; i++) {
-      const block = allBlocks[i];
-      if (i > 0 && i % 5 === 0) {
-        new Notice(`Importing block ${i + 1} / ${allBlocks.length}…`);
-      }
+    let imported = 0;
+    for (const block of allBlocks) {
       try {
         await this.importArenaBlock(block, folderPath, deduplicateName);
+        imported++;
       } catch {
         // Per-block errors don't abort the import
       }
     }
 
     this.refreshViews();
-    new Notice(`Imported "${channelTitle}" (${allBlocks.length} blocks)`);
+    const failed = allBlocks.length - imported;
+    new Notice(
+      `Imported "${channelTitle}" (${imported} blocks${failed ? `, ${failed} failed` : ""})`,
+    );
   }
 
   private async importArenaBlock(
@@ -432,16 +475,18 @@ export default class ArenaPlugin extends Plugin {
         .replace(/[/\\:*?"<>|]/g, "-")
         .trim() || `block-${block.id}`;
 
-    switch (block.class) {
+    switch (block.type) {
       case "Image": {
-        const originalUrl = block.image?.original?.url;
-        const displayUrl = block.image?.display?.url;
+        const originalUrl = block.image?.src;
+        const displayUrl = block.image?.medium?.src;
         const imageUrl = originalUrl ?? displayUrl;
         if (imageUrl) {
-          const ext = imageUrl.split("?")[0].match(/\.\w+$/)?.[0] ?? ".jpg";
-          const fileName = deduplicateName(safeBase, ext);
           try {
             const imgRes = await requestUrl({ url: imageUrl, method: "GET" });
+            const fileName = deduplicateName(
+              safeBase,
+              arenaImageExtension(imageUrl, imgRes.headers),
+            );
             await this.app.vault.createBinary(
               normalizePath(`${folderPath}/${fileName}`),
               imgRes.arrayBuffer,
@@ -455,16 +500,14 @@ export default class ArenaPlugin extends Plugin {
           let fallbackCoverPath = "";
           if (displayUrl && displayUrl !== imageUrl) {
             try {
-              const coverExt =
-                displayUrl.split("?")[0].match(/\.\w+$/)?.[0] ?? ".jpg";
-              const coverFileName = deduplicateName(
-                `${safeBase}-cover`,
-                coverExt,
-              );
               const coverRes = await requestUrl({
                 url: displayUrl,
                 method: "GET",
               });
+              const coverFileName = deduplicateName(
+                `${safeBase}-cover`,
+                arenaImageExtension(displayUrl, coverRes.headers),
+              );
               const coverPath = normalizePath(
                 `${folderPath}/${coverFileName}`,
               );
@@ -495,6 +538,8 @@ export default class ArenaPlugin extends Plugin {
             normalizePath(`${folderPath}/${fallbackName}`),
             lines.join("\n"),
           );
+        } else {
+          throw new Error("Are.na image has no URL.");
         }
         break;
       }
@@ -507,7 +552,7 @@ export default class ArenaPlugin extends Plugin {
           `arena_id: ${block.id}`,
           "---",
           "",
-          block.content ?? "",
+          block.content?.markdown ?? "",
           "",
         ];
         await this.app.vault.create(
@@ -518,20 +563,20 @@ export default class ArenaPlugin extends Plugin {
       }
 
       case "Link":
-      case "Media": {
+      case "Embed": {
         const fileName = deduplicateName(safeBase, ".md");
         const sourceUrl = block.source?.url ?? "";
 
         // Download the Are.na-provided thumbnail/snapshot so the grid can show it
-        const thumbUrl =
-          block.image?.display?.url ?? block.image?.original?.url;
+        const thumbUrl = block.image?.medium?.src ?? block.image?.src;
         let coverImagePath = "";
         if (thumbUrl) {
           try {
-            const coverExt =
-              thumbUrl.split("?")[0].match(/\.\w+$/)?.[0] ?? ".jpg";
-            const coverFileName = deduplicateName(`${safeBase}-cover`, coverExt);
             const coverRes = await requestUrl({ url: thumbUrl, method: "GET" });
+            const coverFileName = deduplicateName(
+              `${safeBase}-cover`,
+              arenaImageExtension(thumbUrl, coverRes.headers),
+            );
             const coverPath = normalizePath(
               `${folderPath}/${coverFileName}`,
             );
@@ -542,20 +587,21 @@ export default class ArenaPlugin extends Plugin {
           }
         }
 
+        const description = block.description?.plain ?? block.description?.markdown ?? "";
         const lines = [
           "---",
-          `type: ${block.class.toLowerCase()}`,
+          `type: ${block.type === "Embed" ? "media" : "link"}`,
           `arena_id: ${block.id}`,
           `url: "${sourceUrl}"`,
-          `title: "${(block.title ?? "").replace(/"/g, '\\"')}"`,
-          `description: "${(block.description ?? "").replace(/"/g, '\\"')}"`,
+          `title: ${JSON.stringify(block.title ?? "")}`,
+          `description: ${JSON.stringify(description)}`,
           `cover_image: "${coverImagePath}"`,
           "---",
           "",
           `# [${block.title ?? safeBase}](${sourceUrl})`,
           "",
         ];
-        if (block.description) lines.push(`> ${block.description}`, "");
+        if (description) lines.push(`> ${description.replace(/\n/g, "\n> ")}`, "");
         await this.app.vault.create(
           normalizePath(`${folderPath}/${fileName}`),
           lines.join("\n"),
@@ -589,17 +635,21 @@ export default class ArenaPlugin extends Plugin {
         const fileName = deduplicateName(safeBase, ".md");
         const connectedSlug = block.slug ?? "";
         const connectedTitle = block.title ?? connectedSlug;
+        const connectedPath = block.owner?.slug
+          ? `${block.owner.slug}/${connectedSlug}`
+          : connectedSlug;
+        const connectedUrl = `https://www.are.na/${connectedPath}`;
         const lines = [
           "---",
           `type: channel`,
           `arena_id: ${block.id}`,
           `arena_slug: "${connectedSlug}"`,
-          `arena_url: "https://www.are.na/${connectedSlug}"`,
+          `arena_url: "${connectedUrl}"`,
           "---",
           "",
           `# ${connectedTitle}`,
           "",
-          `Connected channel: [${connectedTitle}](https://www.are.na/${connectedSlug})`,
+          `Connected channel: [${connectedTitle}](${connectedUrl})`,
           "",
         ];
         await this.app.vault.create(
@@ -615,7 +665,7 @@ export default class ArenaPlugin extends Plugin {
           "---",
           `type: unknown`,
           `arena_id: ${block.id}`,
-          `arena_class: "${block.class ?? ""}"`,
+          `arena_class: "${block.type}"`,
           "---",
           "",
           `\`\`\`json`,
@@ -756,13 +806,6 @@ export default class ArenaPlugin extends Plugin {
       `Refreshing covers for ${candidates.length} block${candidates.length !== 1 ? "s" : ""}…`,
     );
 
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-    };
-    if (this.settings.arenaAccessToken) {
-      headers["Authorization"] = `Bearer ${this.settings.arenaAccessToken}`;
-    }
-
     let fetched = 0;
     let skipped = 0;
     let failed = 0;
@@ -778,22 +821,19 @@ export default class ArenaPlugin extends Plugin {
       if (!arenaId) continue;
 
       try {
-        const res = await requestUrl({
-          url: `https://api.are.na/v2/blocks/${arenaId}`,
-          headers,
-        });
-        const block = res.json as ArenaBlock;
+        const block = await this.requestArena<ArenaBlock>(
+          `/blocks/${encodeURIComponent(arenaId)}`,
+        );
 
-        const thumbUrl =
-          block.image?.display?.url ?? block.image?.original?.url;
+        const thumbUrl = block.image?.medium?.src ?? block.image?.src;
         if (!thumbUrl) {
           skipped++;
           continue;
         }
 
         // Download the image next to the note
-        const coverExt =
-          thumbUrl.split("?")[0].match(/\.\w+$/)?.[0] ?? ".jpg";
+        const imgRes = await requestUrl({ url: thumbUrl, method: "GET" });
+        const coverExt = arenaImageExtension(thumbUrl, imgRes.headers);
         const baseName = file.basename;
         let coverPath = normalizePath(
           `${file.parent!.path}/${baseName}-cover${coverExt}`,
@@ -807,7 +847,6 @@ export default class ArenaPlugin extends Plugin {
           counter++;
         }
 
-        const imgRes = await requestUrl({ url: thumbUrl, method: "GET" });
         await this.app.vault.createBinary(coverPath, imgRes.arrayBuffer);
 
         // Update or insert cover_image in the note's frontmatter
@@ -866,6 +905,9 @@ class ArenaView extends ItemView {
   currentChannel: TFolder | null = null;
   navigationStack: TFolder[] = [];
   pendingBlocks: PendingBlock[] = [];
+  private markdownPreviews = new Map<Element, TFile>();
+  private previewObserver: IntersectionObserver | null = null;
+  private previewComponent: Component | null = null;
 
   constructor(leaf: WorkspaceLeaf, plugin: ArenaPlugin) {
     super(leaf);
@@ -903,12 +945,15 @@ class ArenaView extends ItemView {
   }
 
   async onClose() {
+    this.clearMarkdownPreviews();
     await super.onClose();
     this.contentEl.empty();
   }
 
   onResize() {
-    this.render();
+    if (!this.currentChannel || this.contentEl.querySelector(".arena-parent-row")) {
+      this.render();
+    }
   }
 
   // ── Touch helpers ──────────────────────────────────────────────────────────
@@ -965,6 +1010,7 @@ class ArenaView extends ItemView {
 
   render() {
     const container = this.contentEl;
+    this.clearMarkdownPreviews();
     container.empty();
     container.addClass("arena-container");
 
@@ -976,6 +1022,56 @@ class ArenaView extends ItemView {
 
     type LeafWithHeader = WorkspaceLeaf & { updateHeader?: () => void };
     (this.leaf as LeafWithHeader).updateHeader?.();
+  }
+
+  private clearMarkdownPreviews() {
+    this.previewObserver?.disconnect();
+    this.previewObserver = null;
+    this.markdownPreviews.clear();
+    if (this.previewComponent) {
+      this.removeChild(this.previewComponent);
+      this.previewComponent = null;
+    }
+  }
+
+  private observeMarkdownPreview(preview: HTMLElement, file: TFile) {
+    if (!this.previewObserver) {
+      const component = this.addChild(new Component());
+      this.previewComponent = component;
+      const { IntersectionObserver: PreviewObserver } = preview.win as Window & {
+        IntersectionObserver: typeof IntersectionObserver;
+      };
+      this.previewObserver = new PreviewObserver((entries, observer) => {
+        if (observer !== this.previewObserver) return;
+        for (const { target, isIntersecting } of entries) {
+          if (!isIntersecting) continue;
+          const file = this.markdownPreviews.get(target);
+          if (!file) continue;
+          observer.unobserve(target);
+          this.markdownPreviews.delete(target);
+          void this.renderMarkdownPreview(target as HTMLElement, file, component);
+        }
+      });
+    }
+    this.markdownPreviews.set(preview, file);
+    this.previewObserver.observe(preview);
+  }
+
+  private async renderMarkdownPreview(
+    preview: HTMLElement,
+    file: TFile,
+    component: Component,
+  ) {
+    try {
+      const content = await this.app.vault.cachedRead(file);
+      if (component !== this.previewComponent) return;
+      const stripped = content.replace(/^---[\s\S]*?---\n?/, "");
+      const lines = stripped.trim().split("\n", 8).join("\n");
+      const excerptEl = preview.createDiv({ cls: "arena-block-excerpt" });
+      await MarkdownRenderer.render(this.app, lines, excerptEl, file.path, component);
+    } catch {
+      // Files can disappear between drawing the card and loading its preview.
+    }
   }
 
   // ── Breadcrumb ─────────────────────────────────────────────────────────────
@@ -1069,7 +1165,11 @@ class ArenaView extends ItemView {
     }
   }
 
-  renderParentChannelCard(parent: HTMLElement, channel: ChannelInfo) {
+  renderParentChannelCard(
+    parent: HTMLElement,
+    channel: ChannelInfo,
+    acceptsDrops = false,
+  ) {
     // Outer bordered rectangle that wraps the parent + preview cards
     const wrapper = parent.createDiv({ cls: "arena-parent-row" });
 
@@ -1084,12 +1184,16 @@ class ArenaView extends ItemView {
       1,
       Math.floor((availableWidth + gap) / (cardSize + gap)),
     );
-    const PREVIEW_COUNT = Math.max(0, cols - 1);
+    const previewCount = cols - 1;
 
+    const blocks = previewCount > 0 ? this.getBlocks(channel.folder) : [];
+    // Reserve a slot for a block when the channel has blocks to preview.
+    const subChannelLimit = previewCount - (blocks.length > 0 ? 1 : 0);
     const subChannels = this.getSubChannels(channel.folder).slice(
       0,
-      PREVIEW_COUNT,
+      subChannelLimit,
     );
+    const blockPreviews = blocks.slice(0, previewCount - subChannels.length);
 
     // Inner row: parent card on left, items on right
     const innerRow = wrapper.createDiv({ cls: "arena-parent-inner" });
@@ -1133,65 +1237,57 @@ class ArenaView extends ItemView {
       this.openChannel(channel.folder);
     });
 
-    // Always render exactly PREVIEW_COUNT slots to the right; fill with
-    // sub-channels, then blocks, then blank placeholders.
+    if (acceptsDrops) this.setupDropZone(parentCard, channel.folder);
+
     const subGrid = innerRow.createDiv({ cls: "arena-parent-sub-grid" });
 
-    if (subChannels.length > 0) {
-      for (const sub of subChannels) {
-        const subCard = subGrid.createDiv({ cls: "arena-sub-channel-card" });
+    for (const sub of subChannels) {
+      const subCard = subGrid.createDiv({ cls: "arena-sub-channel-card" });
 
-        const subInfo = subCard.createDiv({ cls: "arena-sub-channel-info" });
-        subInfo.createEl("h3", {
-          text: sub.name,
-          cls: "arena-sub-channel-title",
-        });
+      const subInfo = subCard.createDiv({ cls: "arena-sub-channel-info" });
+      subInfo.createEl("h3", {
+        text: sub.name,
+        cls: "arena-sub-channel-title",
+      });
 
-        const subMeta = subInfo.createDiv({ cls: "arena-sub-meta" });
-        subMeta.createSpan({
-          text: `${sub.blockCount} block${sub.blockCount !== 1 ? "s" : ""}`,
-          cls: "arena-card-meta",
-        });
-        subMeta.createSpan({
-          text: this.timeAgo(sub.lastModified),
-          cls: "arena-card-meta",
-        });
+      const subMeta = subInfo.createDiv({ cls: "arena-sub-meta" });
+      subMeta.createSpan({
+        text: `${sub.blockCount} block${sub.blockCount !== 1 ? "s" : ""}`,
+        cls: "arena-card-meta",
+      });
+      subMeta.createSpan({
+        text: this.timeAgo(sub.lastModified),
+        cls: "arena-card-meta",
+      });
 
-        subCard.addEventListener("click", (e) => {
-          e.stopPropagation();
-          this.openChannel(sub.folder);
-        });
+      subCard.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.openChannel(sub.folder);
+      });
 
-        subCard.addEventListener("contextmenu", (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          this.showChannelContextMenu(e, sub);
-        });
+      subCard.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.showChannelContextMenu(e, sub);
+      });
 
-        if (Platform.isMobile) {
-          this.addLongPress(subCard, (e) => {
-            const touch = e.touches[0] || e.changedTouches[0];
-            if (touch) {
-              const menu = this.buildChannelContextMenu(sub);
-              this.showContextMenuAtPoint(touch.clientX, touch.clientY, menu);
-            }
-          });
-        }
+      if (Platform.isMobile) {
+        this.addLongPress(subCard, (e) => {
+          const touch = e.touches[0] || e.changedTouches[0];
+          if (touch) {
+            const menu = this.buildChannelContextMenu(sub);
+            this.showContextMenuAtPoint(touch.clientX, touch.clientY, menu);
+          }
+        });
       }
+    }
 
-      for (let i = subChannels.length; i < PREVIEW_COUNT; i++) {
-        subGrid.createDiv({ cls: "arena-sub-channel-empty" });
-      }
-    } else {
-      const blocks = this.getBlocks(channel.folder).slice(0, PREVIEW_COUNT);
+    for (const block of blockPreviews) {
+      this.renderBlockCard(subGrid, block);
+    }
 
-      for (const block of blocks) {
-        this.renderBlockCard(subGrid, block);
-      }
-
-      for (let i = blocks.length; i < PREVIEW_COUNT; i++) {
-        subGrid.createDiv({ cls: "arena-sub-channel-empty" });
-      }
+    for (let i = subChannels.length + blockPreviews.length; i < previewCount; i++) {
+      subGrid.createDiv({ cls: "arena-sub-channel-empty" });
     }
   }
 
@@ -1292,52 +1388,6 @@ class ArenaView extends ItemView {
     return menu;
   }
 
-  renderChannelCard(parent: HTMLElement, channel: ChannelInfo) {
-    const card = parent.createDiv({ cls: "arena-card arena-channel-card" });
-
-    const info = card.createDiv({ cls: "arena-card-info" });
-    info.createEl("h3", { text: channel.name, cls: "arena-card-title" });
-
-    const metaLine = info.createDiv({ cls: "arena-card-meta-row" });
-    metaLine.createSpan({
-      text: `${channel.blockCount} blocks`,
-      cls: "arena-card-meta",
-    });
-    if (channel.subChannelCount > 0) {
-      metaLine.createSpan({
-        text: ` · ${channel.subChannelCount} sub-channels`,
-        cls: "arena-card-meta",
-      });
-    }
-    info.createSpan({
-      text: this.timeAgo(channel.lastModified),
-      cls: "arena-card-meta",
-    });
-
-    card.addEventListener("click", (e) => {
-      e.stopPropagation();
-      this.openChannel(channel.folder);
-    });
-
-    card.addEventListener("contextmenu", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      this.showChannelContextMenu(e, channel);
-    });
-
-    if (Platform.isMobile) {
-      this.addLongPress(card, (e) => {
-        const touch = e.touches[0] || e.changedTouches[0];
-        if (touch) {
-          const menu = this.buildChannelContextMenu(channel);
-          this.showContextMenuAtPoint(touch.clientX, touch.clientY, menu);
-        }
-      });
-    }
-
-    this.setupDropZone(card, channel.folder);
-  }
-
   // ── Channel View (blocks + sub-channels) ───────────────────────────────────
 
   renderChannel(container: HTMLElement, folder: TFolder) {
@@ -1388,7 +1438,7 @@ class ArenaView extends ItemView {
       const subGrid = subSection.createDiv({ cls: "arena-grid" });
 
       for (const sub of subChannels) {
-        this.renderChannelCard(subGrid, sub);
+        this.renderParentChannelCard(subGrid, sub, true);
       }
     }
 
@@ -1557,6 +1607,7 @@ class ArenaView extends ItemView {
   renderBlockCard(parent: HTMLElement, block: BlockInfo) {
     const card = parent.createDiv({ cls: "arena-card arena-block-card" });
     const preview = card.createDiv({ cls: "arena-block-preview" });
+    const fm = this.app.metadataCache.getFileCache(block.file)?.frontmatter;
 
     switch (block.type) {
       case "image": {
@@ -1567,7 +1618,6 @@ class ArenaView extends ItemView {
         break;
       }
       case "markdown": {
-        const fm = this.app.metadataCache.getFileCache(block.file)?.frontmatter;
         const coverPath = fm?.cover_image as string | undefined;
         const sourcePlatform = fm?.source_platform as string | undefined;
         if (coverPath) {
@@ -1587,19 +1637,7 @@ class ArenaView extends ItemView {
           }
         }
         preview.addClass("arena-block-text");
-        void (async () => {
-          const content = await this.app.vault.cachedRead(block.file);
-          const stripped = content.replace(/^---[\s\S]*?---\n?/, "");
-          const lines = stripped.trim().split("\n").slice(0, 8).join("\n");
-          const excerptEl = preview.createDiv({ cls: "arena-block-excerpt" });
-          await MarkdownRenderer.render(
-            this.app,
-            lines,
-            excerptEl,
-            block.file.path,
-            this,
-          );
-        })();
+        this.observeMarkdownPreview(preview, block.file);
         break;
       }
       case "pdf":
@@ -1623,8 +1661,7 @@ class ArenaView extends ItemView {
     }
 
     // Add Source button if block has a URL in frontmatter
-    const cache = this.app.metadataCache.getFileCache(block.file);
-    const urlVal: unknown = cache?.frontmatter?.url;
+    const urlVal: unknown = fm?.url;
     const url = typeof urlVal === "string" ? urlVal : undefined;
     if (url) {
       const sourceBtn = card.createDiv({ cls: "arena-source-btn" });
@@ -1996,8 +2033,9 @@ class ArenaView extends ItemView {
   }
 
   async fetchApifyScreenshot(url: string): Promise<string | null> {
-    const token =
-      this.plugin.settings.apifyToken.trim() || apifyTokenFromBuild();
+    // Only ever use the user's own token from settings. Never bake a token into
+    // the bundle: main.js is shipped publicly, so anything in it is public.
+    const token = this.plugin.settings.apifyToken.trim();
     if (!token) return null;
 
     try {
@@ -2150,14 +2188,6 @@ class ArenaView extends ItemView {
         (f): f is TFile => f instanceof TFile && f.name !== CHANNEL_META_FILE,
       );
 
-      const subFolders = child.children.filter(
-        (f): f is TFolder => f instanceof TFolder,
-      );
-
-      const previewImages = files
-        .filter((f) => this.isImageFile(f))
-        .slice(0, 4);
-
       const firstChild = child.children[0];
       const initialMtime =
         firstChild instanceof TFile ? firstChild.stat.mtime : 0;
@@ -2171,10 +2201,7 @@ class ArenaView extends ItemView {
         path: child.path,
         folder: child,
         blockCount: files.length,
-        subChannelCount: subFolders.length,
         lastModified,
-        previewFiles:
-          previewImages.length > 0 ? previewImages : files.slice(0, 4),
       });
     }
 
@@ -2219,10 +2246,6 @@ class ArenaView extends ItemView {
     if (["mp4", "webm", "mov", "avi"].includes(ext)) return "video";
     if (["mp3", "wav", "ogg", "flac", "m4a"].includes(ext)) return "audio";
     return "other";
-  }
-
-  isImageFile(file: TFile): boolean {
-    return this.getBlockType(file) === "image";
   }
 
   openChannel(folder: TFolder) {

@@ -11,6 +11,7 @@ export default defineConfig([
       "jest.config.js",
       "esbuild.config.mjs",
       "eslint.config.mjs",
+      "scripts/check-secrets.mjs",
       "package.json",
       "src/__tests__/**",
     ],

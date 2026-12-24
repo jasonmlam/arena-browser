@@ -1,11 +1,12 @@
 {
   "name": "arena-browser",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Browse vault folders as Are.na-style channels and blocks",
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs",
     "build": "node esbuild.config.mjs production",
+    "postbuild": "node scripts/check-secrets.mjs main.js",
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test 'src/__tests__/**/*.test.ts'",
     "lint": "eslint .",

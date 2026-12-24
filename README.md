@@ -59,9 +59,12 @@ vault/
 
 Arena Browser makes outbound network requests in the following situations:
 
-- **URL bookmarks** — when you paste or drop an HTTP/HTTPS URL into a channel, the plugin fetches the page to read its `<title>` and Open Graph metadata (`og:title`, `og:description`, `og:image`). No data is sent; only an outbound GET is made to the URL you provided.
+- **Are.na imports and cover refreshes** — the plugin requests channel or block data from `api.are.na` and downloads media from URLs supplied by Are.na. If you enter an Are.na access token in settings, it is sent to the Are.na API to authenticate requests. Access to private channels requires a token with permission to view them.
+- **URL bookmarks** — when you paste or drop an HTTP/HTTPS URL into a channel, the plugin fetches the page to read its `<title>` and Open Graph metadata (`og:title`, `og:description`, `og:image`) and downloads any thumbnail it uses.
 - **Spotify & SoundCloud cover art** — for links from `open.spotify.com` and `soundcloud.com`, the plugin calls the platform's public oEmbed endpoint to retrieve the cover thumbnail URL, then downloads that image.
-- **Screenshot previews (optional)** — if you build the plugin with an `APIFY_TOKEN` set in your `.env` file, cover images for bookmarks are fetched via the [Apify](https://apify.com) screenshot API. No token is bundled in a release build unless you explicitly add one yourself.
+- **Screenshot previews (optional)** — if you add an [Apify](https://apify.com) API token under **Settings → Arena Browser → Apify API token**, the plugin sends the bookmark URL and your token to Apify to generate a screenshot.
+
+The plugin reads clipboard contents when you paste into a channel's block input. Pasted images are saved to the vault, and pasted URLs use the bookmark workflow described above.
 
 No analytics, telemetry, or tracking of any kind are collected or transmitted.
 
