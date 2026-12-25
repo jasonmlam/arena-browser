@@ -20,6 +20,7 @@ import {
   AbstractInputSuggest,
   FuzzySuggestModal,
 } from "obsidian";
+import { retryArenaRead } from "./arena-rate-limit";
 
 // ─── Compat shims (getFolderByPath/getFileByPath require v1.5.7) ─────────────
 
@@ -179,6 +180,7 @@ class PickFolderModal extends FuzzySuggestModal<string> {
 
 export default class ArenaPlugin extends Plugin {
   settings: ArenaPluginSettings;
+  private activeChannelImports = new Set<string>();
 
   async onload() {
     await this.loadSettings();
@@ -314,11 +316,11 @@ export default class ArenaPlugin extends Plugin {
 
     let response: RequestUrlResponse;
     try {
-      response = await requestUrl({
+      response = await retryArenaRead(() => requestUrl({
         url: `${ARENA_API_URL}${path}`,
         headers,
         throw: false,
-      });
+      }));
     } catch {
       throw new Error("Could not connect to Are.na. Check your connection and try again.");
     }
@@ -366,6 +368,24 @@ export default class ArenaPlugin extends Plugin {
       return;
     }
 
+    const parent = normalizePath(parentFolder?.path ?? this.settings.rootFolder);
+    const importKey = JSON.stringify([parent, slug]);
+    if (this.activeChannelImports.has(importKey)) return;
+
+    this.activeChannelImports.add(importKey);
+    try {
+      await this.importArenaChannelToFolder(slug, channelUrl, parent);
+    } finally {
+      this.activeChannelImports.delete(importKey);
+    }
+  }
+
+  private async importArenaChannelToFolder(
+    slug: string,
+    channelUrl: string,
+    parent: string,
+  ): Promise<void> {
+    const startNotice = new Notice(`Importing Are.na channel "${slug}"…`);
     let channelData: ArenaChannel;
     const allBlocks: ArenaBlock[] = [];
     try {
@@ -373,6 +393,9 @@ export default class ArenaPlugin extends Plugin {
       channelData = await this.requestArena<ArenaChannel>(channelPath);
       if (!channelData?.id || !channelData.slug) {
         throw new Error("Are.na returned an unexpected channel response.");
+      }
+      if (channelData.title && channelData.title !== slug) {
+        startNotice.setMessage(`Importing Are.na channel "${channelData.title}"…`);
       }
       let page: number | null = 1;
       while (page !== null) {
@@ -404,7 +427,6 @@ export default class ArenaPlugin extends Plugin {
       channelUrl = `https://www.are.na/${channelData.owner.slug}/${channelData.slug}`;
     }
     const folderName = channelTitle.replace(/[/\\:*?"<>|]/g, "-").trim() || slug;
-    const parent = parentFolder ? parentFolder.path : this.settings.rootFolder;
     const folderPath = normalizePath(`${parent}/${folderName}`);
 
     const existing = this.app.vault.getAbstractFileByPath(folderPath);
@@ -2371,6 +2393,14 @@ class ImportChannelModal extends Modal {
     contentEl.createEl("h2", { text: "Import Are.na channel" });
 
     let urlValue = "";
+    let submitted = false;
+    const submit = () => {
+      const url = urlValue.trim();
+      if (submitted || !url) return;
+      submitted = true;
+      this.close();
+      this.onSubmit(url);
+    };
 
     new Setting(contentEl)
       .setName("Are.na channel URL")
@@ -2382,10 +2412,9 @@ class ImportChannelModal extends Modal {
             urlValue = value;
           });
         text.inputEl.addEventListener("keydown", (e: KeyboardEvent) => {
-          if (e.key === "Enter" && urlValue.trim()) {
-            this.onSubmit(urlValue.trim());
-            this.close();
-          }
+          if (e.key !== "Enter" || e.isComposing) return;
+          e.preventDefault();
+          submit();
         });
         window.setTimeout(() => text.inputEl.focus(), 50);
       });
@@ -2394,12 +2423,7 @@ class ImportChannelModal extends Modal {
       btn
         .setButtonText("Import")
         .setCta()
-        .onClick(() => {
-          if (urlValue.trim()) {
-            this.onSubmit(urlValue.trim());
-            this.close();
-          }
-        }),
+        .onClick(submit),
     );
   }
 
