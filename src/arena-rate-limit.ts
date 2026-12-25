@@ -4,7 +4,7 @@ const DEFAULT_RETRY_DELAY = 60_000;
 
 function retryDelay(headers: Record<string, string>, now: number): number {
   const values = new Map(
-    Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value.trim()]),
+    Object.keys(headers).map((name) => [name.toLowerCase(), headers[name].trim()]),
   );
   const retryAfter = values.get("retry-after") ?? "";
   const retryAfterDelay = /^\d+$/.test(retryAfter)

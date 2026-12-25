@@ -113,10 +113,12 @@ interface ArenaContentsPage {
 }
 
 function arenaImageExtension(url: string, headers: Record<string, string>): string {
-  const contentType = Object.entries(headers).find(
-    ([key]) => key.toLowerCase() === "content-type",
-  )?.[1];
-  if (contentType?.startsWith("image/webp")) return ".webp";
+  const contentTypeHeader = Object.keys(headers).find(
+    (name) => name.toLowerCase() === "content-type",
+  );
+  if (contentTypeHeader && headers[contentTypeHeader]?.startsWith("image/webp")) {
+    return ".webp";
+  }
   return new URL(url).pathname.match(/\.\w+$/)?.[0] ?? ".jpg";
 }
 
